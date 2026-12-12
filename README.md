@@ -25,7 +25,7 @@ parses an image produced by `mksquashfs` and exposes it through the shared
 | ReadLink / Symlinks | ✅ | Targets read; followed during path resolution |
 | Compression — gzip / xz / zstd / lzo / lz4 | ✅ | gzip (zlib), xz (LZMA2, Delta and BCJ filters), zstd, LZO1X, LZ4 |
 | Compression — lzma (legacy) | ✅ | Standalone LZMA1 stream decoded |
-| Create image (`BuildFromDir`) | ✅ | Build a SquashFS 4.0 image from a tree; gzip or uncompressed; `unsquashfs`-readable |
+| Create image (`BuildFromDir`) | ✅ | Build a SquashFS 4.0 image from a tree; gzip, zstd, xz, lz4 or uncompressed; `unsquashfs`-readable |
 | In-place writes (`WriteFile`/`MkDir`/…) | ❌ | The archive is immutable once written; mutators return `ErrReadOnly` |
 
 ## References
@@ -200,7 +200,12 @@ the kerneljudge README.
 - Writing (`BuildFromDir`): gzip, zstd, xz, lz4 or uncompressed images, with
   fragment packing, modification times kept, all owned by uid/gid 0, no xattrs.
   The image is padded to 4096 bytes. Once written, an image is immutable (no
-  in-place edits).
+  in-place edits). Files of 4 GiB or more (or starting past 4 GiB) get the
+  extended file inode (LREG) and directory listings over 64 KiB the extended
+  directory inode (LDIR), as mksquashfs does; setuid, setgid and sticky bits are
+  kept. Anything the format cannot represent (an entry name over 256 bytes, a
+  table offset or directory over 2^32-1 bytes, more than 2^32-1 inodes) fails
+  with `ErrTooLarge` instead of wrapping. The image is built in memory.
 - Extended attributes are read (`(*FS).Xattrs`); the builder does not write them.
 - `Stat` does not follow a final symlink (lstat); `ReadLink` gives the target.
 - One path lookup follows at most 40 symlinks IN TOTAL (a `go-volumes/safeio`

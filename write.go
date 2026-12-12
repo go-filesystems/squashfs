@@ -6,9 +6,13 @@ package squashfs
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
+	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 )
 
 // defaultBlockSize is the data block size used by Build (matches mksquashfs).
@@ -54,13 +58,48 @@ type node struct {
 	name     string
 	mode     uint16 // full mode (type bits + perms)
 	uid, gid uint32
-	target   string  // symlink target
-	data     []byte  // regular-file contents
+	target   string // symlink target
+	data     []byte // regular-file contents
+	// src, when data is nil, supplies the contents lazily: size bytes read
+	// through ReadAt. It lets a test (or a later streaming scan) describe a
+	// file larger than 4 GiB without allocating it.
+	src      io.ReaderAt
+	size     int64
 	mtime    uint32  // modification time, unix seconds (clamped to uint32)
 	children []*node // directory entries
 	// filled in during emit:
-	inodeRef uint64
-	inodeNum uint32
+	inodeRef  uint64
+	inodeNum  uint32
+	parentNum uint32 // inode number of the containing directory (root: itself)
+}
+
+// length is the size in bytes of the regular file's contents.
+func (n *node) length() uint64 {
+	if n.data == nil && n.src != nil {
+		if n.size < 0 {
+			return 0
+		}
+		return uint64(n.size)
+	}
+	return uint64(len(n.data))
+}
+
+// readAt fills p with the contents starting at off.
+func (n *node) readAt(p []byte, off uint64) error {
+	if n.data == nil && n.src != nil {
+		_, err := n.src.ReadAt(p, int64(off))
+		if err == io.EOF && off+uint64(len(p)) <= n.length() {
+			err = nil
+		}
+		return err
+	}
+	copy(p, n.data[off:])
+	return nil
+}
+
+// unrepresentable wraps ErrTooLarge for a value the on-disk format cannot hold.
+func unrepresentable(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", ErrTooLarge, fmt.Sprintf(format, args...))
 }
 
 // BuildFromDir creates a SquashFS image at imgPath from the directory tree
@@ -84,7 +123,7 @@ func scanDir(dir string) (*node, error) {
 	if err != nil {
 		return nil, err
 	}
-	root := &node{name: "", mode: sIFDIR | uint16(fi.Mode().Perm()), mtime: unixSeconds(fi)}
+	root := &node{name: "", mode: sIFDIR | permBits(fi.Mode()), mtime: unixSeconds(fi)}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
@@ -108,7 +147,7 @@ func scanEntry(path, name string) (*node, error) {
 	}
 	switch {
 	case fi.IsDir():
-		n := &node{name: name, mode: sIFDIR | uint16(fi.Mode().Perm()), mtime: unixSeconds(fi)}
+		n := &node{name: name, mode: sIFDIR | permBits(fi.Mode()), mtime: unixSeconds(fi)}
 		entries, err := os.ReadDir(path)
 		if err != nil {
 			return nil, err
@@ -134,10 +173,26 @@ func scanEntry(path, name string) (*node, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &node{name: name, mode: sIFREG | uint16(fi.Mode().Perm()), data: data, mtime: unixSeconds(fi)}, nil
+		return &node{name: name, mode: sIFREG | permBits(fi.Mode()), data: data, mtime: unixSeconds(fi)}, nil
 	default:
 		return nil, nil // skip devices/fifos/sockets for now
 	}
+}
+
+// permBits is the 12 permission bits of m: rwx for owner, group and other plus
+// the setuid, setgid and sticky bits, which Mode.Perm() alone drops.
+func permBits(m os.FileMode) uint16 {
+	b := uint16(m.Perm())
+	if m&os.ModeSetuid != 0 {
+		b |= 0o4000
+	}
+	if m&os.ModeSetgid != 0 {
+		b |= 0o2000
+	}
+	if m&os.ModeSticky != 0 {
+		b |= 0o1000
+	}
+	return b
 }
 
 // imageWriter accumulates the on-disk image as it is built.
@@ -230,6 +285,14 @@ func buildImage(root *node, opts BuildOptions) ([]byte, error) {
 	// it here keeps the rest of the layout correct automatically.
 	iw.data.Write(make([]byte, superblockSize))
 	iw.writeCompressorOptions()
+
+	// Number every inode up front (post-order, children sorted by name) so a
+	// directory knows its parent's number and its subdirectory count when it is
+	// emitted, instead of the old hard-coded parent of 1.
+	if err := iw.numberTree(root); err != nil {
+		return nil, err
+	}
+	setParents(root, root.inodeNum)
 
 	// Emit the tree (post-order: children before their parent directory).
 	if err := iw.emitNode(root); err != nil {
@@ -400,62 +463,135 @@ func (iw *imageWriter) emitNode(n *node) error {
 	}
 }
 
-func (iw *imageWriter) nextInode() uint32 { iw.inodeNum++; return iw.inodeNum }
+// numberTree gives every node its inode number, post-order (children before
+// their directory, children sorted by name), and rejects what the directory
+// entry format cannot hold. The count of numbers handed out ends in
+// iw.inodeNum.
+func (iw *imageWriter) numberTree(n *node) error {
+	if n.mode&0xF000 == sIFDIR {
+		sort.SliceStable(n.children, func(i, j int) bool { return n.children[i].name < n.children[j].name })
+		for _, c := range n.children {
+			// A directory entry stores len(name)-1 in 16 bits and the format
+			// caps names at SQUASHFS_NAME_LEN (256); '/' and NUL cannot appear.
+			if l := len(c.name); l == 0 || l > squashNameLen || strings.ContainsAny(c.name, "/\x00") {
+				return unrepresentable("directory entry name %q (length %d) is not 1..%d bytes without '/' or NUL", c.name, l, squashNameLen)
+			}
+			if err := iw.numberTree(c); err != nil {
+				return err
+			}
+		}
+	}
+	if iw.inodeNum == math.MaxUint32 {
+		return unrepresentable("more than %d inodes", uint32(math.MaxUint32))
+	}
+	iw.inodeNum++
+	n.inodeNum = iw.inodeNum
+	return nil
+}
 
-// emitFileInode writes a file's data blocks then its basic-file inode. When
-// fragment packing is enabled the trailing partial block (size mod blockSize)
-// is appended to a shared fragment block instead of a full data block.
+// squashNameLen is SQUASHFS_NAME_LEN, the longest directory-entry name.
+const squashNameLen = 256
+
+// setParents records, for every node, the number of the directory holding it.
+// The root's parent is the root itself, as mksquashfs writes it.
+func setParents(n *node, parent uint32) {
+	n.parentNum = parent
+	for _, c := range n.children {
+		setParents(c, n.inodeNum)
+	}
+}
+
+// emitFileInode writes a file's data blocks then its file inode: a basic one,
+// or an extended (LREG) one when the size or the start of the blocks does not
+// fit in 32 bits. When fragment packing is enabled the trailing partial block
+// (size mod blockSize) is appended to a shared fragment block instead of a
+// full data block.
 func (iw *imageWriter) emitFileInode(n *node) error {
 	useFrag := !iw.opts.NoFragments
-	bs := int(iw.blockSize)
+	bs := uint64(iw.blockSize)
+	size := n.length()
+	if size > math.MaxInt64 {
+		return unrepresentable("file %q: size %d does not fit the signed 64-bit file_size", n.name, size)
+	}
 
 	// Number of bytes stored as full data blocks. With fragments enabled this
 	// is floor(size/blockSize)*blockSize, leaving the remainder for a fragment;
 	// otherwise the whole file is full blocks (last one short).
-	fullLen := len(n.data)
+	fullLen := size
 	if useFrag {
-		fullLen = (len(n.data) / bs) * bs
+		fullLen = (size / bs) * bs
 	}
 
 	blocksStart := uint64(iw.data.Len())
 	var blockSizes []uint32
-	for off := 0; off < fullLen; off += bs {
-		end := off + bs
-		if end > fullLen {
-			end = fullLen
+	buf := make([]byte, 0, bs)
+	for off := uint64(0); off < fullLen; off += bs {
+		end := min(off+bs, fullLen)
+		// bytes.Buffer cannot hold more than MaxInt bytes (2 GiB on a 32-bit
+		// build); say so instead of panicking.
+		if uint64(iw.data.Len())+(end-off) > math.MaxInt {
+			return unrepresentable("image larger than %d bytes cannot be built in memory on this platform", math.MaxInt)
 		}
-		blockSizes = append(blockSizes, iw.writeDataBlock(n.data[off:end]))
+		buf = buf[:end-off]
+		if err := n.readAt(buf, off); err != nil {
+			return fmt.Errorf("squashfs: read %q at %d: %w", n.name, off, err)
+		}
+		blockSizes = append(blockSizes, iw.writeDataBlock(buf))
 	}
 
 	fragIdx := uint32(invalidFrag)
 	fragOffset := uint32(0)
-	if useFrag && fullLen < len(n.data) {
-		fragIdx, fragOffset = iw.addToFragment(n.data[fullLen:])
+	if useFrag && fullLen < size {
+		tail := make([]byte, size-fullLen)
+		if err := n.readAt(tail, fullLen); err != nil {
+			return fmt.Errorf("squashfs: read %q at %d: %w", n.name, fullLen, err)
+		}
+		fragIdx, fragOffset = iw.addToFragment(tail)
 	}
 
-	n.inodeNum = iw.nextInode()
 	n.inodeRef = iw.inodes.ref()
-
-	le := binary.LittleEndian
-	hdr := make([]byte, 16+16)
-	le.PutUint16(hdr[0:], inodeBasicFile)
-	le.PutUint16(hdr[2:], n.mode&0o7777)
-	le.PutUint16(hdr[4:], 0)       // uid idx
-	le.PutUint16(hdr[6:], 0)       // gid idx
-	le.PutUint32(hdr[8:], n.mtime) // mtime
-	le.PutUint32(hdr[12:], n.inodeNum)
-	le.PutUint32(hdr[16:], uint32(blocksStart)) // start_block (32-bit)
-	le.PutUint32(hdr[20:], fragIdx)             // fragment table index
-	le.PutUint32(hdr[24:], fragOffset)          // offset within fragment block
-	le.PutUint32(hdr[28:], uint32(len(n.data))) // file_size
-	body := hdr
-	for _, s := range blockSizes {
-		var b [4]byte
-		le.PutUint32(b[:], s)
-		body = append(body, b[:]...)
-	}
-	iw.inodes.write(body)
+	iw.inodes.write(encodeFileInode(n, size, blocksStart, fragIdx, fragOffset, blockSizes))
 	return nil
+}
+
+// encodeFileInode returns the inode-table bytes of a regular file. Like
+// mksquashfs (create_inode) it emits the extended LREG inode (type 9, 64-bit
+// start_block and file_size) as soon as the size or the start of the data
+// blocks reaches 2^32, and the basic inode (type 2) otherwise.
+func encodeFileInode(n *node, size, blocksStart uint64, fragIdx, fragOffset uint32, blockSizes []uint32) []byte {
+	le := binary.LittleEndian
+	long := size > math.MaxUint32 || blocksStart > math.MaxUint32
+	var body []byte
+	if long {
+		body = make([]byte, 16+40)
+		le.PutUint16(body[0:], inodeExtFile)
+	} else {
+		body = make([]byte, 16+16)
+		le.PutUint16(body[0:], inodeBasicFile)
+	}
+	le.PutUint16(body[2:], n.mode&0o7777)
+	le.PutUint16(body[4:], 0) // uid idx
+	le.PutUint16(body[6:], 0) // gid idx
+	le.PutUint32(body[8:], n.mtime)
+	le.PutUint32(body[12:], n.inodeNum)
+	if long {
+		le.PutUint64(body[16:], blocksStart)
+		le.PutUint64(body[24:], size)
+		le.PutUint64(body[32:], 0) // sparse: bytes of holes, none recorded
+		le.PutUint32(body[40:], 1) // nlink
+		le.PutUint32(body[44:], fragIdx)
+		le.PutUint32(body[48:], fragOffset)
+		le.PutUint32(body[52:], noXattr)
+	} else {
+		le.PutUint32(body[16:], uint32(blocksStart))
+		le.PutUint32(body[20:], fragIdx)    // fragment table index
+		le.PutUint32(body[24:], fragOffset) // offset within fragment block
+		le.PutUint32(body[28:], uint32(size))
+	}
+	for _, s := range blockSizes {
+		body = le.AppendUint32(body, s)
+	}
+	return body
 }
 
 // addToFragment appends tail to the current fragment block, flushing first if
@@ -499,7 +635,6 @@ func (iw *imageWriter) writeDataBlock(block []byte) uint32 {
 }
 
 func (iw *imageWriter) emitSymlinkInode(n *node) {
-	n.inodeNum = iw.nextInode()
 	n.inodeRef = iw.inodes.ref()
 	le := binary.LittleEndian
 	body := make([]byte, 16+8)
@@ -516,46 +651,84 @@ func (iw *imageWriter) emitSymlinkInode(n *node) {
 // emitDirInode writes n's directory listing into the dir table, then its
 // basic-directory inode. Children must already be emitted.
 func (iw *imageWriter) emitDirInode(n *node) error {
-	sort.Slice(n.children, func(i, j int) bool { return n.children[i].name < n.children[j].name })
-
 	dirStart := iw.dirs.ref()
+	if dirStart>>16 > math.MaxUint32 {
+		return unrepresentable("directory table offset %d does not fit the 32-bit start_block", dirStart>>16)
+	}
 	dirBlock := uint32(dirStart >> 16)
 	dirOffset := uint16(dirStart & 0xFFFF)
 
-	listing := iw.buildDirListing(n)
+	listing, err := iw.buildDirListing(n)
+	if err != nil {
+		return err
+	}
+	// file_size counts the listing plus 3 (the implicit "." and ".." bias).
+	fileSize := uint64(len(listing)) + 3
+	if fileSize > math.MaxUint32 {
+		return unrepresentable("directory %q: listing of %d bytes exceeds 2^32-1", n.name, len(listing))
+	}
 	iw.dirs.write(listing)
 
-	n.inodeNum = iw.nextInode()
 	n.inodeRef = iw.inodes.ref()
 
+	// nlink counts "." , the entry in the parent and one ".." per subdirectory.
+	nlink := uint32(2)
+	for _, c := range n.children {
+		if c.mode&0xF000 == sIFDIR {
+			nlink++
+		}
+	}
+
 	le := binary.LittleEndian
-	body := make([]byte, 16+16)
-	le.PutUint16(body[0:], inodeBasicDir)
+	var body []byte
+	if fileSize > math.MaxUint16 {
+		// Basic directories hold a 16-bit size: use LDIR (type 8).
+		body = make([]byte, 16+24)
+		le.PutUint16(body[0:], inodeExtDir)
+		le.PutUint32(body[16:], nlink)
+		le.PutUint32(body[20:], uint32(fileSize))
+		le.PutUint32(body[24:], dirBlock)
+		le.PutUint32(body[28:], n.parentNum)
+		le.PutUint16(body[32:], 0) // i_count: no directory index
+		le.PutUint16(body[34:], dirOffset)
+		le.PutUint32(body[36:], noXattr)
+	} else {
+		body = make([]byte, 16+16)
+		le.PutUint16(body[0:], inodeBasicDir)
+		le.PutUint32(body[16:], dirBlock)
+		le.PutUint32(body[20:], nlink)
+		le.PutUint16(body[24:], uint16(fileSize))
+		le.PutUint16(body[26:], dirOffset)
+		le.PutUint32(body[28:], n.parentNum)
+	}
 	le.PutUint16(body[2:], n.mode&0o7777)
 	le.PutUint32(body[8:], n.mtime)
 	le.PutUint32(body[12:], n.inodeNum)
-	le.PutUint32(body[16:], dirBlock)                  // start_block (dir table)
-	le.PutUint32(body[20:], uint32(len(n.children))+2) // nlink (entries + . + ..)
-	le.PutUint16(body[24:], uint16(len(listing)+3))    // file_size (+3 bias)
-	le.PutUint16(body[26:], dirOffset)
-	le.PutUint32(body[28:], 1) // parent inode (approx; refined for non-root not required by unsquashfs -l)
 	iw.inodes.write(body)
 	return nil
 }
 
 // buildDirListing encodes n's children as SquashFS directory headers+entries.
 // All children of one inode-table metadata block share a header (≤256 entries).
-func (iw *imageWriter) buildDirListing(n *node) []byte {
+func (iw *imageWriter) buildDirListing(n *node) ([]byte, error) {
 	le := binary.LittleEndian
 	var out []byte
 	i := 0
 	for i < len(n.children) {
 		// Group entries that share the same inode-table metadata block and fit
 		// within 256 per header.
+		if n.children[i].inodeRef>>16 > math.MaxUint32 {
+			return nil, unrepresentable("inode table offset %d does not fit the 32-bit directory header start", n.children[i].inodeRef>>16)
+		}
 		baseBlock := uint32(n.children[i].inodeRef >> 16)
 		baseInode := n.children[i].inodeNum
 		j := i
-		for j < len(n.children) && j-i < 256 && uint32(n.children[j].inodeRef>>16) == baseBlock {
+		// A new header also starts when the inode-number delta would not fit
+		// the entry's signed 16 bits (post-order numbering can spread siblings).
+		for j < len(n.children) && j-i < 256 && n.children[j].inodeRef>>16 == uint64(baseBlock) {
+			if d := int64(n.children[j].inodeNum) - int64(baseInode); d < math.MinInt16 || d > math.MaxInt16 {
+				break
+			}
 			j++
 		}
 		hdr := make([]byte, 12)
@@ -564,17 +737,20 @@ func (iw *imageWriter) buildDirListing(n *node) []byte {
 		le.PutUint32(hdr[8:], baseInode)     // base inode number
 		out = append(out, hdr...)
 		for _, c := range n.children[i:j] {
+			// Names were validated by numberTree (1..256 bytes), and the delta
+			// fits int16 by the grouping rule above.
+			delta := int64(c.inodeNum) - int64(baseInode)
 			e := make([]byte, 8)
-			le.PutUint16(e[0:], uint16(c.inodeRef&0xFFFF))                         // offset in inode block
-			le.PutUint16(e[2:], uint16(int16(int64(c.inodeNum)-int64(baseInode)))) // inode delta
-			le.PutUint16(e[4:], dirEntryType(c.mode))                              // type
-			le.PutUint16(e[6:], uint16(len(c.name)-1))                             // name length - 1
+			le.PutUint16(e[0:], uint16(c.inodeRef&0xFFFF)) // offset in inode block
+			le.PutUint16(e[2:], uint16(int16(delta)))      // inode delta
+			le.PutUint16(e[4:], dirEntryType(c.mode))      // type
+			le.PutUint16(e[6:], uint16(len(c.name)-1))     // name length - 1
 			e = append(e, []byte(c.name)...)
 			out = append(out, e...)
 		}
 		i = j
 	}
-	return out
+	return out, nil
 }
 
 // dirEntryType maps a mode to the SquashFS basic inode type stored in dir
