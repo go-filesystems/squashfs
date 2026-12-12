@@ -76,10 +76,7 @@ type node struct {
 // length is the size in bytes of the regular file's contents.
 func (n *node) length() uint64 {
 	if n.data == nil && n.src != nil {
-		if n.size < 0 {
-			return 0
-		}
-		return uint64(n.size)
+		return uint64(max(n.size, 0))
 	}
 	return uint64(len(n.data))
 }
@@ -734,7 +731,7 @@ func (iw *imageWriter) buildDirListing(n *node) ([]byte, error) {
 		}
 		baseBlock := uint32(n.children[i].inodeRef >> 16)
 		baseInode := n.children[i].inodeNum
-		j := i
+		j := i + 1 // the first entry always belongs to its own header
 		// A new header also starts when the inode-number delta would not fit
 		// the entry's signed 16 bits (post-order numbering can spread siblings).
 		for j < len(n.children) && j-i < 256 && n.children[j].inodeRef>>16 == uint64(baseBlock) {
