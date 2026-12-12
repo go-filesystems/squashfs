@@ -661,7 +661,7 @@ var (
 // emitDirInodeAt is emitDirInode for a directory listing that will start at
 // the dir-table reference dirStart.
 func (iw *imageWriter) emitDirInodeAt(n *node, dirStart uint64) error {
-	if dirStart>>16 > math.MaxUint32 {
+	if dirStart >= uint64(1)<<48 { // block part (dirStart>>16) beyond 32 bits
 		return unrepresentable("directory table offset %d does not fit the 32-bit start_block", dirStart>>16)
 	}
 	dirBlock := uint32(dirStart >> 16)
@@ -726,7 +726,7 @@ func (iw *imageWriter) buildDirListing(n *node) ([]byte, error) {
 	for i < len(n.children) {
 		// Group entries that share the same inode-table metadata block and fit
 		// within 256 per header.
-		if n.children[i].inodeRef>>16 > math.MaxUint32 {
+		if n.children[i].inodeRef >= uint64(1)<<48 {
 			return nil, unrepresentable("inode table offset %d does not fit the 32-bit directory header start", n.children[i].inodeRef>>16)
 		}
 		baseBlock := uint32(n.children[i].inodeRef >> 16)
