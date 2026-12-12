@@ -314,3 +314,116 @@ func TestBuildDirectoryDeltaSplitsHeaders(t *testing.T) {
 		t.Errorf("ListDir /b: %d, %v", len(ents), err)
 	}
 }
+
+type failReader struct{}
+
+func (failReader) ReadAt([]byte, int64) (int, error) { return 0, errors.New("boom") }
+
+// A source read error stops the build, for a full block and for a fragment tail.
+func TestBuildPropagatesSourceReadError(t *testing.T) {
+	for name, size := range map[string]int64{"block": 2 * defaultBlockSize, "tail": 100} {
+		root := &node{mode: sIFDIR | 0o755, children: []*node{
+			{name: "f", mode: sIFREG | 0o644, src: failReader{}, size: size},
+		}}
+		if _, err := buildImage(root, BuildOptions{}); err == nil || !strings.Contains(err.Error(), "boom") {
+			t.Errorf("%s: err = %v, want the source error", name, err)
+		}
+	}
+}
+
+// A lazily supplied file reads back exactly, including through a reader that
+// reports io.EOF together with the last bytes; a negative size is empty.
+func TestBuildLazySourceRoundTrip(t *testing.T) {
+	content := pattern(2*defaultBlockSize + 321)
+	root := &node{mode: sIFDIR | 0o755, children: []*node{
+		{name: "lazy", mode: sIFREG | 0o644, src: bytes.NewReader(content), size: int64(len(content))},
+		{name: "neg", mode: sIFREG | 0o644, src: bytes.NewReader(content), size: -5},
+	}}
+	img, err := buildImage(root, BuildOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs, err := Open(bytes.NewReader(img), int64(len(img)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, err := fs.ReadFile("/lazy"); err != nil || !bytes.Equal(b, content) {
+		t.Errorf("lazy file differs (%v)", err)
+	}
+	if b, err := fs.ReadFile("/neg"); err != nil || len(b) != 0 {
+		t.Errorf("negative size: %d bytes, %v; want empty", len(b), err)
+	}
+}
+
+func TestBuildRefusesImageOverInMemoryLimit(t *testing.T) {
+	old := maxImageBytes
+	maxImageBytes = 1000
+	t.Cleanup(func() { maxImageBytes = old })
+	root := &node{mode: sIFDIR | 0o755, children: []*node{
+		{name: "f", mode: sIFREG | 0o644, data: pattern(3 * defaultBlockSize)},
+	}}
+	if _, err := buildImage(root, BuildOptions{Uncompressed: true}); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("err = %v, want ErrTooLarge", err)
+	}
+}
+
+func TestBuildRefusesDirectoryOverSizeLimit(t *testing.T) {
+	old := maxDirFileSize
+	maxDirFileSize = 100
+	t.Cleanup(func() { maxDirFileSize = old })
+	root := &node{mode: sIFDIR | 0o755}
+	for i := range 20 {
+		root.children = append(root.children, &node{name: fmt.Sprintf("file-%02d", i), mode: sIFREG | 0o644})
+	}
+	if _, err := buildImage(root, BuildOptions{}); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("err = %v, want ErrTooLarge", err)
+	}
+}
+
+func TestNumberTreeRefusesInodeCountOverflow(t *testing.T) {
+	iw := &imageWriter{inodeNum: math.MaxUint32}
+	if err := iw.numberTree(&node{mode: sIFREG}); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("err = %v, want ErrTooLarge", err)
+	}
+	iw = &imageWriter{inodeNum: math.MaxUint32 - 1}
+	if err := iw.numberTree(&node{mode: sIFREG}); err != nil || iw.inodeNum != math.MaxUint32 {
+		t.Errorf("last legal inode: %v, number %d", err, iw.inodeNum)
+	}
+}
+
+// A bad name two levels down is found by the recursion.
+func TestNumberTreeRefusesNestedBadName(t *testing.T) {
+	root := &node{mode: sIFDIR | 0o755, children: []*node{
+		{name: "d", mode: sIFDIR | 0o755, children: []*node{{name: "a/b", mode: sIFREG}}},
+	}}
+	if err := (&imageWriter{}).numberTree(root); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("err = %v, want ErrTooLarge", err)
+	}
+}
+
+// Table offsets that do not fit 32 bits are refused, not truncated.
+func TestEmitDirInodeRefusesOffsetsOverFourGiB(t *testing.T) {
+	newIW := func() *imageWriter {
+		iw := &imageWriter{blockSize: defaultBlockSize}
+		iw.inodes = &metaWriter{iw: iw}
+		iw.dirs = &metaWriter{iw: iw}
+		return iw
+	}
+	dir := &node{name: "d", mode: sIFDIR | 0o755}
+	// dir-table start block past 2^32
+	if err := newIW().emitDirInodeAt(dir, uint64(1)<<(32+16)); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("dir start: err = %v, want ErrTooLarge", err)
+	}
+	if err := newIW().emitDirInodeAt(dir, uint64(1)<<(32+16)-1); err != nil {
+		t.Errorf("dir start just below 2^32: %v", err)
+	}
+	// a child whose inode sits past 2^32 in the inode table
+	dir.children = []*node{{name: "c", mode: sIFREG, inodeNum: 1, inodeRef: uint64(1) << (32 + 16)}}
+	if err := newIW().emitDirInode(dir); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("child ref: err = %v, want ErrTooLarge", err)
+	}
+	dir.children[0].inodeRef = uint64(1)<<(32+16) - 1
+	if err := newIW().emitDirInode(dir); err != nil {
+		t.Errorf("child ref just below 2^32: %v", err)
+	}
+}

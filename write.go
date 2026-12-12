@@ -510,9 +510,6 @@ func (iw *imageWriter) emitFileInode(n *node) error {
 	useFrag := !iw.opts.NoFragments
 	bs := uint64(iw.blockSize)
 	size := n.length()
-	if size > math.MaxInt64 {
-		return unrepresentable("file %q: size %d does not fit the signed 64-bit file_size", n.name, size)
-	}
 
 	// Number of bytes stored as full data blocks. With fragments enabled this
 	// is floor(size/blockSize)*blockSize, leaving the remainder for a fragment;
@@ -529,8 +526,8 @@ func (iw *imageWriter) emitFileInode(n *node) error {
 		end := min(off+bs, fullLen)
 		// bytes.Buffer cannot hold more than MaxInt bytes (2 GiB on a 32-bit
 		// build); say so instead of panicking.
-		if uint64(iw.data.Len())+(end-off) > math.MaxInt {
-			return unrepresentable("image larger than %d bytes cannot be built in memory on this platform", math.MaxInt)
+		if uint64(iw.data.Len())+(end-off) > maxImageBytes {
+			return unrepresentable("image larger than %d bytes cannot be built in memory on this platform", maxImageBytes)
 		}
 		buf = buf[:end-off]
 		if err := n.readAt(buf, off); err != nil {
@@ -651,7 +648,22 @@ func (iw *imageWriter) emitSymlinkInode(n *node) {
 // emitDirInode writes n's directory listing into the dir table, then its
 // basic-directory inode. Children must already be emitted.
 func (iw *imageWriter) emitDirInode(n *node) error {
-	dirStart := iw.dirs.ref()
+	return iw.emitDirInodeAt(n, iw.dirs.ref())
+}
+
+// Limits the writer enforces; variables so a test can lower them instead of
+// allocating gigabytes.
+var (
+	// maxImageBytes bounds the in-memory image (a bytes.Buffer holds at most
+	// MaxInt bytes: 2 GiB on a 32-bit build).
+	maxImageBytes uint64 = math.MaxInt
+	// maxDirFileSize is the largest directory file_size (u32), listing + 3.
+	maxDirFileSize uint64 = math.MaxUint32
+)
+
+// emitDirInodeAt is emitDirInode for a directory listing that will start at
+// the dir-table reference dirStart.
+func (iw *imageWriter) emitDirInodeAt(n *node, dirStart uint64) error {
 	if dirStart>>16 > math.MaxUint32 {
 		return unrepresentable("directory table offset %d does not fit the 32-bit start_block", dirStart>>16)
 	}
@@ -664,7 +676,7 @@ func (iw *imageWriter) emitDirInode(n *node) error {
 	}
 	// file_size counts the listing plus 3 (the implicit "." and ".." bias).
 	fileSize := uint64(len(listing)) + 3
-	if fileSize > math.MaxUint32 {
+	if fileSize > maxDirFileSize {
 		return unrepresentable("directory %q: listing of %d bytes exceeds 2^32-1", n.name, len(listing))
 	}
 	iw.dirs.write(listing)
